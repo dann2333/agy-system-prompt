@@ -1,15 +1,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { loadEffectivePrompt, MARKER_SOURCE } from "./config.mjs";
+import { loadInjectionFile, MARKER_SOURCE } from "./config.mjs";
 import { loadState, resolveStatePath, saveState } from "./state.mjs";
-import { renderTemplate } from "./template.mjs";
-import { inspectTranscript } from "./transcript.mjs";
-
-const VALID_TAG_RE = /^[a-zA-Z_][a-zA-Z0-9._-]*$/;
+import { buildContentPrefix, inspectTranscript } from "./transcript.mjs";
 
 /**
- * Compute a short deterministic SHA-256 hex digest.
+ * Compute a short deterministic SHA-256 hex digest of the full file content.
  *
  * @param {string} text
  * @returns {string}
@@ -19,57 +16,32 @@ export function shortDigest(text) {
 }
 
 /**
- * Format the final systemMessage string for injection into Antigravity.
- *
- * @param {{
- *   body: string,
- *   digest: string,
- *   reason: string,
- *   wrapTag: string,
- *   postCompactNote: string
- * }} params
- * @returns {string}
- */
-export function formatSystemMessage({ body, digest, reason, wrapTag, postCompactNote }) {
-  const isPostCompact = reason === "post_compact" || reason === "rewind_recovery";
-  const prefixNote =
-    isPostCompact && typeof postCompactNote === "string" && postCompactNote.trim()
-      ? `${postCompactNote.trim()}\n\n`
-      : "";
-
-  const cleanTag = typeof wrapTag === "string" ? wrapTag.trim() : "";
-  if (!cleanTag) {
-    return `${prefixNote}${body}`;
-  }
-
-  const safeTag = VALID_TAG_RE.test(cleanTag) ? cleanTag : "persistent_system_prompt";
-  return `<${safeTag} source="${MARKER_SOURCE}" digest="${digest}" trigger="${reason}">\n${prefixNote}${body}\n</${safeTag}>`;
-}
-
-/**
  * Build a strictly protojson-compatible Antigravity hook response payload.
- * Every value inside `metadata` is strictly a string (proto `map<string, string>`).
+ * Injects the entire file content verbatim into `systemMessage.systemMessage`
+ * with string-only `metadata` values (`map<string, string>`).
  *
  * @param {{
- *   systemMessage: string,
+ *   content: string,
+ *   filePath: string,
  *   digest: string,
  *   reason: string,
  *   injectionCount: number,
- *   sourcesCount: number
+ *   bytes: number
  * }} params
  */
-export function buildInjectPayload({ systemMessage, digest, reason, injectionCount, sourcesCount }) {
+export function buildInjectPayload({ content, filePath, digest, reason, injectionCount, bytes }) {
   return {
     injectSteps: [
       {
         systemMessage: {
-          systemMessage,
+          systemMessage: content,
           metadata: {
             source: MARKER_SOURCE,
+            file: String(filePath),
             reason: String(reason),
             digest: String(digest),
+            bytes: String(bytes),
             injectionCount: String(injectionCount),
-            sourcesCount: String(sourcesCount),
           },
         },
       },
@@ -80,12 +52,12 @@ export function buildInjectPayload({ systemMessage, digest, reason, injectionCou
 /**
  * Append a debug JSON line if debugging is enabled.
  *
- * @param {string} configHome
+ * @param {string} geminiDir
  * @param {Record<string, unknown>} entry
  */
-function writeDebugLog(configHome, entry) {
+function writeDebugLog(geminiDir, entry) {
   try {
-    const logPath = path.join(configHome, "debug.jsonl");
+    const logPath = path.join(geminiDir, "agy-system-prompt.debug.jsonl");
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
     fs.appendFileSync(
       logPath,
@@ -124,55 +96,37 @@ export function parseCompactCommand(lastUserInput) {
 /**
  * Core lifecycle hook engine for `SessionStart` and `PreInvocation`.
  *
- * Guarantees:
- * 1. Injects the resolved layered system prompt before the first model call (`SessionStart`).
- * 2. Avoids duplicate injections on normal turns (`PreInvocation` returns `{}`).
- * 3. Automatically detects context compaction (`/compact`, `/compact <msg>`, and auto-compaction),
- *    conversation `/rewind`, missed `SessionStart`, and prompt hot-reloads on disk, and re-injects
- *    verbatim before the next model invocation.
+ * Behavior:
+ * 1. Fixedly reads `~/.gemini/system-prompt.md` (or the configured file under `~/.gemini/`)
+ *    in its entirety, verbatim, with zero truncation or alteration.
+ * 2. Injects the full file once at `SessionStart` before the first model invocation.
+ * 3. Returns `{}` on normal turns (zero duplicate injection / zero extra tokens).
+ * 4. Automatically detects manual `/compact`, `/compact <msg>`, mid-turn auto-compaction
+ *    (`CHECKPOINT` in `transcript.jsonl`), `/rewind`, missed `SessionStart`, or file edits
+ *    on disk, and immediately re-injects the full file verbatim before the next model call.
  *
  * @param {Record<string, any>} hookInput
  * @param {{
  *   env?: Record<string, string | undefined>,
  *   homeDir?: string,
- *   configHome?: string,
  *   now?: Date,
  *   dryRun?: boolean
  * }} [options]
- * @returns {{
- *   output: Record<string, unknown>,
- *   decision: {
- *     injected: boolean,
- *     reason: string,
- *     digest: string | null,
- *     strategy: string,
- *     sources: Array<{ kind: string, label: string, path: string | null, chars: number }>,
- *     warnings: string[],
- *     statePath: string | null,
- *     transcript: Record<string, unknown> | null
- *   }
- * }}
  */
 export function handleHookEvent(hookInput = {}, options = {}) {
   const env = options.env || process.env;
   const now = options.now instanceof Date ? options.now : new Date();
   const eventName = typeof hookInput.hookEventName === "string" ? hookInput.hookEventName : "";
 
-  const effective = loadEffectivePrompt({
-    cwd: hookInput.cwd,
-    workspacePaths: hookInput.workspacePaths,
-    env,
-    homeDir: options.homeDir,
-    configHome: options.configHome,
-  });
-
-  const { config } = effective;
+  const loaded = loadInjectionFile({ env, homeDir: options.homeDir });
+  const { config } = loaded;
 
   const makeNoop = (reason, extra = {}) => {
     if (config.debug && !options.dryRun) {
-      writeDebugLog(effective.configHome, {
+      writeDebugLog(loaded.geminiDir, {
         eventName,
         conversationId: hookInput.conversationId || "",
+        filePath: loaded.filePath,
         injected: false,
         reason,
         ...extra,
@@ -183,10 +137,10 @@ export function handleHookEvent(hookInput = {}, options = {}) {
       decision: {
         injected: false,
         reason,
+        filePath: loaded.filePath,
+        bytes: loaded.bytes,
         digest: extra.digest || null,
-        strategy: config.strategy,
-        sources: effective.sources,
-        warnings: effective.warnings,
+        warnings: loaded.warnings,
         statePath: extra.statePath || null,
         transcript: extra.transcript || null,
       },
@@ -197,19 +151,18 @@ export function handleHookEvent(hookInput = {}, options = {}) {
     return makeNoop("unsupported_event");
   }
 
-  if (!effective.enabled) {
+  if (!loaded.enabled) {
     return makeNoop("disabled");
   }
 
-  if (config.strategy === "rule-only") {
-    return makeNoop("strategy_rule_only");
+  if (!loaded.exists) {
+    return makeNoop("file_not_found");
   }
 
-  if (!effective.rawText) {
-    return makeNoop("empty_prompt");
+  if (!loaded.hasContent) {
+    return makeNoop("empty_file");
   }
 
-  // Subagent gating (Antigravity provides rootConversationId !== conversationId for subagents)
   const isSubagent = Boolean(
     hookInput.rootConversationId &&
       hookInput.conversationId &&
@@ -219,29 +172,19 @@ export function handleHookEvent(hookInput = {}, options = {}) {
     return makeNoop("subagent_skipped");
   }
 
-  // Compute canonical content digest (independent of `{{event}}` so trigger label never causes false drift)
-  const canonicalRendered = config.renderTemplates
-    ? renderTemplate(effective.rawText, {
-        cwd: hookInput.cwd,
-        workspacePaths: hookInput.workspacePaths,
-        modelName: hookInput.modelName,
-        conversationId: hookInput.conversationId,
-        rootConversationId: hookInput.rootConversationId,
-        now,
-        includeEvent: false,
-      })
-    : effective.rawText;
-
-  const digest = shortDigest(canonicalRendered);
+  const digest = shortDigest(loaded.content);
+  const expectedPrefix = buildContentPrefix(loaded.content);
 
   const statePath = resolveStatePath(hookInput, {
     env,
-    configHome: effective.configHome,
+    homeDir: options.homeDir,
   });
   const state = loadState(statePath);
-  const transcript = inspectTranscript(hookInput.transcriptPath, state);
+  const transcript = inspectTranscript(hookInput.transcriptPath, state, {
+    expectedPrefix,
+    expectedDigest: digest,
+  });
 
-  // Sync transcript cache fields onto state
   const updateTranscriptCache = (nextState) => {
     if (transcript.exists) {
       nextState.transcriptSize = transcript.size;
@@ -260,22 +203,6 @@ export function handleHookEvent(hookInput = {}, options = {}) {
   };
 
   const commitInjection = (reason, extraState = {}) => {
-    const finalBody = config.renderTemplates
-      ? renderTemplate(canonicalRendered, {
-          event: reason,
-          now,
-          includeEvent: true,
-        })
-      : canonicalRendered;
-
-    const systemMessage = formatSystemMessage({
-      body: finalBody,
-      digest,
-      reason,
-      wrapTag: config.wrapTag,
-      postCompactNote: config.postCompactNote,
-    });
-
     const nextInjectionCount = (state.injectionCount || 0) + 1;
     const nextState = {
       ...state,
@@ -283,6 +210,7 @@ export function handleHookEvent(hookInput = {}, options = {}) {
       hasInjected: true,
       injectionCount: nextInjectionCount,
       lastInjectedDigest: digest,
+      lastInjectedFilePath: loaded.filePath,
       lastInjectedReason: reason,
       lastInjectedAt: now.toISOString(),
       lastInjectedNumSteps:
@@ -309,17 +237,20 @@ export function handleHookEvent(hookInput = {}, options = {}) {
     }
 
     const output = buildInjectPayload({
-      systemMessage,
+      content: loaded.content,
+      filePath: loaded.filePath,
       digest,
       reason,
       injectionCount: nextInjectionCount,
-      sourcesCount: effective.sources.length,
+      bytes: loaded.bytes,
     });
 
     if (config.debug && !options.dryRun) {
-      writeDebugLog(effective.configHome, {
+      writeDebugLog(loaded.geminiDir, {
         eventName,
         conversationId: hookInput.conversationId || "",
+        filePath: loaded.filePath,
+        bytes: loaded.bytes,
         injected: true,
         reason,
         digest,
@@ -337,10 +268,10 @@ export function handleHookEvent(hookInput = {}, options = {}) {
       decision: {
         injected: true,
         reason,
+        filePath: loaded.filePath,
+        bytes: loaded.bytes,
         digest,
-        strategy: config.strategy,
-        sources: effective.sources,
-        warnings: effective.warnings,
+        warnings: loaded.warnings,
         statePath,
         transcript,
       },
@@ -349,21 +280,6 @@ export function handleHookEvent(hookInput = {}, options = {}) {
 
   // --- Event 1: SessionStart ---
   if (eventName === "SessionStart") {
-    // In `hybrid` mode, the native `always_on` rule already covers initial session start;
-    // hooks focus on post-compaction / rewind reinforcement.
-    if (config.strategy === "hybrid") {
-      const nextState = {
-        ...state,
-        hasInjected: true,
-        lastInjectedDigest: digest,
-        lastInjectedReason: "hybrid_rule_baseline",
-        lastInjectedNumSteps: 0,
-        lastObservedNumSteps: 0,
-      };
-      updateTranscriptCache(nextState);
-      if (!options.dryRun) saveState(statePath, nextState);
-      return makeNoop("hybrid_rule_baseline", { digest, statePath, transcript });
-    }
     return commitInjection("session_start", { turnCount: 0 });
   }
 
@@ -375,8 +291,6 @@ export function handleHookEvent(hookInput = {}, options = {}) {
   const nextTurnCount = invocationNum === 0 ? (state.turnCount || 0) + 1 : state.turnCount || 0;
   const compactCmd = parseCompactCommand(hookInput.lastUserInput);
 
-  // If Antigravity ever fires PreInvocation for a bare `/compact` (compact-and-stop),
-  // arm pendingCompactReinject rather than injecting right before compaction.
   if (compactCmd.isBareCompact) {
     const nextState = {
       ...state,
@@ -400,7 +314,6 @@ export function handleHookEvent(hookInput = {}, options = {}) {
   const triggeredByCheckpoint =
     hasCheckpoint && !markerAlreadyCoversCheckpoint && checkpointNewerThanState;
 
-  // Build deduplication key for `/compact <message>` turns
   const compactTurnKey = compactCmd.isCompactWithMessage
     ? shortDigest(
         `${compactCmd.trimmed}|${initialNumSteps ?? ""}|${transcript.checkpointCount}`
@@ -414,7 +327,7 @@ export function handleHookEvent(hookInput = {}, options = {}) {
     });
   }
 
-  // Layer 2: Pending compact flag or explicit `/compact <follow-up>` command
+  // Layer 2: Pending compact flag or explicit `/compact <follow-up>`
   if (state.pendingCompactReinject) {
     return commitInjection("post_compact", {
       turnCount: nextTurnCount,
@@ -446,14 +359,12 @@ export function handleHookEvent(hookInput = {}, options = {}) {
     return commitInjection("rewind_recovery", { turnCount: nextTurnCount });
   }
 
-  // Layer 4: Missed SessionStart (e.g. plugin enabled mid-session or resumed legacy session)
+  // Layer 4: Missed SessionStart (e.g. plugin enabled mid-session or resumed session)
   if (!state.hasInjected && !transcript.hasSeenMarker) {
-    if (config.strategy !== "hybrid") {
-      return commitInjection("first_invocation", { turnCount: nextTurnCount });
-    }
+    return commitInjection("first_invocation", { turnCount: nextTurnCount });
   }
 
-  // Layer 5: Prompt content changed on disk (hot-reload)
+  // Layer 5: File content updated on disk (hot-reload)
   const activeDigest = state.lastInjectedDigest || transcript.latestMarkerDigest;
   if (
     config.reinjectOnChange &&
@@ -464,11 +375,7 @@ export function handleHookEvent(hookInput = {}, options = {}) {
     return commitInjection("prompt_updated", { turnCount: nextTurnCount });
   }
 
-  // Layer 6: Explicit `every-turn` strategy or periodic turn reinforcement
-  if (config.strategy === "every-turn" && invocationNum === 0) {
-    return commitInjection("every_turn", { turnCount: nextTurnCount });
-  }
-
+  // Layer 6: Optional periodic turn reinforcement
   if (
     config.reinjectEveryNTurns > 0 &&
     invocationNum === 0 &&
@@ -482,6 +389,7 @@ export function handleHookEvent(hookInput = {}, options = {}) {
     ...state,
     hasInjected: state.hasInjected || transcript.hasSeenMarker,
     lastInjectedDigest: state.lastInjectedDigest || transcript.latestMarkerDigest || digest,
+    lastInjectedFilePath: loaded.filePath,
     turnCount: nextTurnCount,
     lastObservedNumSteps: initialNumSteps ?? state.lastObservedNumSteps,
   };

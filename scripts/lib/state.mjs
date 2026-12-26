@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { getConfigHome } from "./config.mjs";
+import { getGeminiDir, PLUGIN_NAME } from "./config.mjs";
 
 const STATE_FILENAME = ".agy-system-prompt-state.json";
 
@@ -21,15 +21,15 @@ function sanitizeConversationId(id) {
 
 /**
  * Determine the per-conversation state file path.
- * Uses `${artifactDirectoryPath}/scratch/.agy-system-prompt-state.json` when available
- * (Antigravity's official recommended hook state location), otherwise falls back to
- * `${PLUGIN_DATA}/state/` or `<configHome>/state/`.
+ * Prefers `${artifactDirectoryPath}/scratch/.agy-system-prompt-state.json` (Antigravity's
+ * official recommended hook state directory), falling back to `${PLUGIN_DATA}/state/` or
+ * `~/.gemini/.agy-system-prompt-state/`.
  *
  * @param {{
  *   artifactDirectoryPath?: string,
  *   conversationId?: string
  * }} hookInput
- * @param {{ env?: Record<string, string | undefined>, configHome?: string }} [options]
+ * @param {{ env?: Record<string, string | undefined>, homeDir?: string }} [options]
  * @returns {string}
  */
 export function resolveStatePath(hookInput = {}, options = {}) {
@@ -37,12 +37,12 @@ export function resolveStatePath(hookInput = {}, options = {}) {
     return path.join(hookInput.artifactDirectoryPath, "scratch", STATE_FILENAME);
   }
   const env = options.env || process.env;
-  const baseDir =
-    (env.PLUGIN_DATA && env.PLUGIN_DATA.trim()) ||
-    options.configHome ||
-    getConfigHome(env);
+  if (env.PLUGIN_DATA && env.PLUGIN_DATA.trim()) {
+    const safeId = sanitizeConversationId(hookInput.conversationId || "default");
+    return path.join(env.PLUGIN_DATA.trim(), "state", `${safeId}.json`);
+  }
   const safeId = sanitizeConversationId(hookInput.conversationId || "default");
-  return path.join(baseDir, "state", `${safeId}.json`);
+  return path.join(getGeminiDir(env, options.homeDir), `.${PLUGIN_NAME}-state`, `${safeId}.json`);
 }
 
 /**
@@ -50,10 +50,11 @@ export function resolveStatePath(hookInput = {}, options = {}) {
  */
 export function createEmptyState() {
   return {
-    version: 1,
+    version: 2,
     hasInjected: false,
     injectionCount: 0,
     lastInjectedDigest: null,
+    lastInjectedFilePath: null,
     lastInjectedReason: null,
     lastInjectedAt: null,
     lastInjectedNumSteps: null,

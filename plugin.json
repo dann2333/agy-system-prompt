@@ -3,12 +3,12 @@
   "name": "agy-system-prompt",
   "displayName": "Persistent System Prompt",
   "version": "1.0.0",
-  "description": "Inject custom system prompts before Antigravity CLI sessions start and automatically preserve them across /compact and auto-compaction.",
+  "description": "Fixedly reads ~/.gemini/system-prompt.md and injects its entire content verbatim before session start and after /compact or auto-compaction.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Show my active persistent system prompt configuration and sources",
-    "Create a workspace persistent system prompt for this repository",
-    "Run a compaction dry-run test to verify prompt persistence"
+    "Show the status and contents of my ~/.gemini/system-prompt.md injection file",
+    "Switch the fixed injection file under ~/.gemini/ to a different filename",
+    "Run a compaction dry-run test to verify full verbatim persistence"
   ],
   "author": {
     "name": "dann2333",

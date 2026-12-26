@@ -1,7 +1,7 @@
 {
   "name": "agy-system-prompt",
   "version": "1.0.0",
-  "description": "Antigravity CLI plugin that injects custom system prompts before session start and preserves them across /compact and auto-compaction.",
+  "description": "Antigravity CLI plugin that fixedly reads ~/.gemini/system-prompt.md and injects its entire content verbatim before session start and across /compact.",
   "type": "module",
   "license": "MIT",
   "engines": {

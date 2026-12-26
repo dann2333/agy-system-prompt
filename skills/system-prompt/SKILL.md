@@ -1,21 +1,17 @@
 ---
 name: system-prompt
 description: >-
-  Inspect, edit, switch profiles, or test persistent system prompts managed by
-  the agy-system-prompt plugin. Use when the user wants to configure system
-  prompts that inject before session start and survive /compact and
-  auto-compaction.
+  Inspect, edit, switch, or test the fixed ~/.gemini/system-prompt.md file
+  injected verbatim by the agy-system-prompt plugin before session start and
+  preserved across /compact and auto-compaction.
 ---
 
 # Persistent System Prompt Manager (`/system-prompt`)
 
-Help the user inspect, configure, or verify their persistent system prompts for
-Antigravity CLI using the bundled `agy-system-prompt` CLI tool.
+Help the user inspect, edit, switch, or verify the fixed injection file under
+`~/.gemini/` managed by `agy-system-prompt` (default: `~/.gemini/system-prompt.md`).
 
 ## Locating the CLI
-
-Prefer `agy-system-prompt` if installed on `PATH`; otherwise run the bundled
-script directly with Node.js:
 
 ```bash
 if command -v agy-system-prompt >/dev/null 2>&1; then
@@ -27,33 +23,18 @@ fi
 
 ## Common Workflows
 
-1. **Inspect active prompt, sources, and strategy**:
+1. **Inspect current fixed file and status**:
    - Run `$CLI status` and `$CLI show`.
-   - Summarize which layers are active (global config, profiles, workspace
-     `.agents/system-prompt.md`, and session env vars), total size, and active
-     compaction persistence strategy (`auto`, `every-turn`, `hybrid`, or
-     `rule-only`).
+   - Report the resolved file path (default `~/.gemini/system-prompt.md`),
+     file size, SHA-256 digest, and enabled state.
 
-2. **Initialize or update prompts**:
-   - Global prompt: `$CLI init` then `$CLI set "<prompt text>"` (or edit
-     `~/.gemini/config/agy-system-prompt/prompt.md`).
-   - Workspace prompt: `$CLI init --workspace` then `$CLI set --workspace "<prompt text>"`
-     (writes `.agents/system-prompt.md` in the project root).
-   - Register additional files: `$CLI add-file /path/to/prompt.md`.
+2. **Initialize or update the fixed file**:
+   - Create starter file: `$CLI init`
+   - Replace full contents: `$CLI set "<prompt text>"` or `$CLI set --file /path/to/prompt.md`
+   - Switch to a different fixed filename under `~/.gemini/`: `$CLI use inject.md`
+     (writes `{"file": "inject.md"}` into `~/.gemini/agy-system-prompt.json`).
 
-3. **Switch or create named profiles**:
-   - List profiles: `$CLI profile list`
-   - Create profile: `$CLI profile create <name> "<prompt text>"`
-   - Activate profile: `$CLI profile use <name>`
-   - Deactivate profile: `$CLI profile clear`
-
-4. **Verify compaction persistence**:
-   - Run `$CLI test-compact` to simulate `SessionStart`, normal turns (verifying
-     zero duplicate injections), manual `/compact`, mid-turn auto-compaction,
-     and `/rewind` recovery.
-
-5. **Optional native `always_on` rule sync**:
-   - If the user also wants Antigravity's native `always_on` rule layer (under
-     `~/.gemini/config/rules/agy-system-prompt.md`), run `$CLI sync-rule` and
-     optionally switch strategy with `$CLI config set strategy hybrid` or
-     `rule-only`.
+3. **Verify verbatim compaction persistence**:
+   - Run `$CLI test-compact` to confirm the entire file is injected verbatim at
+     `SessionStart` and re-injected verbatim after `/compact`, mid-turn
+     auto-compaction, and `/rewind` without duplicating on normal turns.

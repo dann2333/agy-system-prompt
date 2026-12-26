@@ -3,11 +3,12 @@ import { MARKER_SOURCE } from "./config.mjs";
 
 const FULL_SCAN_MAX_BYTES = 8 * 1024 * 1024; // 8 MiB
 const LARGE_FILE_OVERLAP_BYTES = 64 * 1024; // 64 KiB overlap for in-place rewrites near tail
+const PREFIX_MATCH_LENGTH = 256;
 
 /**
  * Determine whether a parsed transcript.jsonl record represents a compaction checkpoint.
  * Supports Antigravity's verified `type: "CHECKPOINT"` format as well as proto-prefixed
- * and future compaction record shapes.
+ * and object-key compaction record shapes.
  *
  * @param {Record<string, unknown>} record
  * @returns {boolean}
@@ -33,17 +34,32 @@ export function isCheckpointRecord(record) {
 }
 
 /**
- * Extract our injection marker digest from a transcript record if it was injected by this plugin.
+ * Build a verbatim prefix matcher for detecting raw (unwrapped) full-file injections
+ * in `transcript.jsonl`, even when Antigravity truncates long records around ~4 KB.
+ *
+ * @param {string | undefined} content
+ * @returns {string}
+ */
+export function buildContentPrefix(content) {
+  if (typeof content !== "string" || !content) return "";
+  return content.slice(0, PREFIX_MATCH_LENGTH);
+}
+
+/**
+ * Determine whether a transcript record represents an injection produced by this plugin.
+ * Supports:
+ * 1. `metadata.source === "agy-system-prompt"` (top-level or nested under `systemMessage`)
+ * 2. Verbatim content prefix matching on system steps (zero wrapper tags required, even for >30 KB files)
  *
  * @param {Record<string, unknown>} record
+ * @param {{ expectedPrefix?: string, expectedDigest?: string }} [matchOptions]
  * @returns {{ matched: boolean, digest: string | null }}
  */
-export function matchInjectedMarker(record) {
+export function matchInjectedMarker(record, matchOptions = {}) {
   if (!record || typeof record !== "object") {
     return { matched: false, digest: null };
   }
 
-  // Check metadata object (both top-level and nested under systemMessage)
   const metaCandidates = [
     record.metadata,
     record.systemMessage && typeof record.systemMessage === "object"
@@ -52,7 +68,11 @@ export function matchInjectedMarker(record) {
   ];
 
   for (const meta of metaCandidates) {
-    if (meta && typeof meta === "object" && /** @type {Record<string, unknown>} */ (meta).source === MARKER_SOURCE) {
+    if (
+      meta &&
+      typeof meta === "object" &&
+      /** @type {Record<string, unknown>} */ (meta).source === MARKER_SOURCE
+    ) {
       const digest =
         typeof (/** @type {Record<string, unknown>} */ (meta).digest) === "string"
           ? /** @type {string} */ (/** @type {Record<string, unknown>} */ (meta).digest)
@@ -61,15 +81,19 @@ export function matchInjectedMarker(record) {
     }
   }
 
-  // Only inspect text content on system/generic records to avoid matching user prompts or tool output discussing the plugin
+  // Only inspect text content on system steps so user prompts or tool outputs never false-match
   const type = typeof record.type === "string" ? record.type.toUpperCase() : "";
   const source = typeof record.source === "string" ? record.source.toUpperCase() : "";
   const isSystemStep =
-    type.includes("SYSTEM") ||
-    source === "SYSTEM" ||
-    Boolean(record.systemMessage);
+    type.includes("SYSTEM") || source === "SYSTEM" || Boolean(record.systemMessage);
 
   if (!isSystemStep) {
+    return { matched: false, digest: null };
+  }
+
+  const expectedPrefix =
+    typeof matchOptions.expectedPrefix === "string" ? matchOptions.expectedPrefix : "";
+  if (!expectedPrefix) {
     return { matched: false, digest: null };
   }
 
@@ -87,15 +111,11 @@ export function matchInjectedMarker(record) {
   }
 
   for (const text of textCandidates) {
-    if (!text.includes(MARKER_SOURCE)) continue;
-    const tagMatch = /<[a-zA-Z0-9_-]+\s+[^>]*source="agy-system-prompt"[^>]*>/.exec(text);
-    if (tagMatch) {
-      const digestMatch = /digest="([a-f0-9]+)"/i.exec(tagMatch[0]);
-      return { matched: true, digest: digestMatch ? digestMatch[1] : null };
-    }
-    const commentMatch = /<!--\s*agy-system-prompt(?:\s+digest=([a-f0-9]+))?\s*-->/i.exec(text);
-    if (commentMatch) {
-      return { matched: true, digest: commentMatch[1] || null };
+    if (text.startsWith(expectedPrefix)) {
+      return {
+        matched: true,
+        digest: matchOptions.expectedDigest || null,
+      };
     }
   }
 
@@ -103,8 +123,7 @@ export function matchInjectedMarker(record) {
 }
 
 /**
- * Extract a numeric ordering key from a transcript record (`step_index` preferred,
- * falling back to `stepIdx` or the 0-based line number).
+ * Extract numeric step ordering key (`step_index` preferred, falling back to `stepIdx` or line index).
  *
  * @param {Record<string, unknown>} record
  * @param {number} fallbackLineIndex
@@ -121,14 +140,14 @@ function getRecordStepIndex(record, fallbackLineIndex) {
 }
 
 /**
- * Scan raw JSONL text and summarize checkpoint & injection marker positions.
+ * Scan raw JSONL text and summarize checkpoint and injection positions.
  *
  * @param {string} text
- * @param {number} [startingLineIndex]
+ * @param {number} startingLineIndex
+ * @param {{ expectedPrefix?: string, expectedDigest?: string }} matchOptions
  */
-function scanJsonlChunk(text, startingLineIndex = 0) {
+function scanJsonlChunk(text, startingLineIndex, matchOptions) {
   const lines = text.split("\n");
-  // If the file doesn't end with newline, still attempt parsing the final line if complete JSON
   let lineIndex = startingLineIndex;
   const checkpointSteps = new Set();
   let latestCheckpointStep = -1;
@@ -163,7 +182,7 @@ function scanJsonlChunk(text, startingLineIndex = 0) {
       }
     }
 
-    const marker = matchInjectedMarker(record);
+    const marker = matchInjectedMarker(record, matchOptions);
     if (marker.matched && step >= latestMarkerStep) {
       latestMarkerStep = step;
       latestMarkerDigest = marker.digest;
@@ -185,17 +204,13 @@ function scanJsonlChunk(text, startingLineIndex = 0) {
 
 /**
  * Inspect an Antigravity `transcript.jsonl` file for compaction checkpoints and
- * previously injected system prompt markers.
- *
- * - Skips reading completely when `(size, mtimeMs)` matches the cached state.
- * - Detects truncation/rewrites (e.g. `/rewind`) when `size < prevState.transcriptSize`.
- * - Performs a fast full scan for files <= 8 MiB (catching in-place `RUNNING -> DONE` rewrites)
- *   and an overlapped tail scan for larger files.
+ * previously injected verbatim system prompts.
  *
  * @param {string | undefined} transcriptPath
  * @param {Record<string, any>} [prevState]
+ * @param {{ expectedPrefix?: string, expectedDigest?: string }} [matchOptions]
  */
-export function inspectTranscript(transcriptPath, prevState = {}) {
+export function inspectTranscript(transcriptPath, prevState = {}, matchOptions = {}) {
   const empty = {
     exists: false,
     size: 0,
@@ -228,7 +243,12 @@ export function inspectTranscript(transcriptPath, prevState = {}) {
   const prevMtime = typeof prevState.transcriptMtimeMs === "number" ? prevState.transcriptMtimeMs : -1;
 
   // Fast path: transcript has not changed since last check
-  if (prevSize === stat.size && prevMtime === stat.mtimeMs && prevState.transcriptSnapshot) {
+  if (
+    prevSize === stat.size &&
+    prevMtime === stat.mtimeMs &&
+    prevState.transcriptSnapshot &&
+    (!matchOptions.expectedDigest || prevState.lastInjectedDigest === matchOptions.expectedDigest)
+  ) {
     return {
       ...prevState.transcriptSnapshot,
       exists: true,
@@ -241,7 +261,6 @@ export function inspectTranscript(transcriptPath, prevState = {}) {
 
   const truncated = prevSize > 0 && stat.size < prevSize;
 
-  // Full scan for normal-sized transcripts (<= 8 MiB) or after truncation
   if (stat.size <= FULL_SCAN_MAX_BYTES || truncated || !prevState.transcriptSnapshot) {
     let content;
     try {
@@ -250,7 +269,7 @@ export function inspectTranscript(transcriptPath, prevState = {}) {
       return empty;
     }
 
-    const result = scanJsonlChunk(content, 0);
+    const result = scanJsonlChunk(content, 0, matchOptions);
     return {
       exists: true,
       size: stat.size,
@@ -291,7 +310,6 @@ export function inspectTranscript(transcriptPath, prevState = {}) {
 
   let chunk = buf.toString("utf8");
   if (readStart > 0) {
-    // Align to the start of the first full line inside the overlap window
     const firstNewline = chunk.indexOf("\n");
     if (firstNewline >= 0) {
       chunk = chunk.slice(firstNewline + 1);
@@ -299,7 +317,7 @@ export function inspectTranscript(transcriptPath, prevState = {}) {
   }
 
   const prevSnap = prevState.transcriptSnapshot;
-  const delta = scanJsonlChunk(chunk, (prevSnap.highestStepIndex || 0) + 1);
+  const delta = scanJsonlChunk(chunk, (prevSnap.highestStepIndex || 0) + 1, matchOptions);
 
   let checkpointCount = prevSnap.checkpointCount || 0;
   for (const step of delta.checkpointSteps) {
@@ -313,7 +331,8 @@ export function inspectTranscript(transcriptPath, prevState = {}) {
     delta.latestCheckpointStep
   );
   const latestCheckpointStatus =
-    delta.latestCheckpointStep >= (prevSnap.latestCheckpointStep ?? -1) && delta.latestCheckpointStep >= 0
+    delta.latestCheckpointStep >= (prevSnap.latestCheckpointStep ?? -1) &&
+    delta.latestCheckpointStep >= 0
       ? delta.latestCheckpointStatus
       : prevSnap.latestCheckpointStatus;
 
