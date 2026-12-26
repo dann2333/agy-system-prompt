@@ -86,7 +86,7 @@ test("hooks.json strictly conforms to Antigravity native hooks contract", () => 
 test("bundled skill SKILL.md has valid frontmatter matching directory name", () => {
   const skillPath = path.join(ROOT, "skills", "system-prompt", "SKILL.md");
   assert.ok(fs.existsSync(skillPath));
-  const text = fs.readFileSync(skillPath, "utf8");
+  const text = fs.readFileSync(skillPath, "utf8").replace(/\r\n/g, "\n");
   assert.ok(text.startsWith("---\n"), "SKILL.md must begin with YAML frontmatter");
   const endIdx = text.indexOf("\n---\n", 4);
   assert.ok(endIdx > 0, "SKILL.md frontmatter must be properly closed");
