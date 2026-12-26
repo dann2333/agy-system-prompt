@@ -1,0 +1,31 @@
+{
+  "name": "agy-system-prompt",
+  "version": "1.0.0",
+  "description": "Antigravity CLI plugin that injects custom system prompts before session start and preserves them across /compact and auto-compaction.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "agy-system-prompt": "./scripts/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "sim": "node ./scripts/cli.mjs test-compact"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dann2333/agy-system-prompt.git"
+  },
+  "homepage": "https://github.com/dann2333/agy-system-prompt#readme",
+  "keywords": [
+    "antigravity",
+    "agy",
+    "plugin",
+    "system-prompt",
+    "compact",
+    "hooks",
+    "cli"
+  ]
+}

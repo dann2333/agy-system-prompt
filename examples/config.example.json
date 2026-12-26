@@ -1,0 +1,18 @@
+{
+  "enabled": true,
+  "strategy": "auto",
+  "activeProfile": null,
+  "prompt": "",
+  "promptFiles": [
+    "prompt.md"
+  ],
+  "workspaceAutoDiscover": true,
+  "includeSubagents": false,
+  "reinjectOnChange": true,
+  "reinjectEveryNTurns": 0,
+  "renderTemplates": true,
+  "wrapTag": "persistent_system_prompt",
+  "postCompactNote": "Context compaction occurred. The following persistent system instructions remain strictly in effect.",
+  "separator": "\n\n---\n\n",
+  "debug": false
+}

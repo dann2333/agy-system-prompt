@@ -1,0 +1,28 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-system-prompt",
+  "displayName": "Persistent System Prompt",
+  "version": "1.0.0",
+  "description": "Inject custom system prompts before Antigravity CLI sessions start and automatically preserve them across /compact and auto-compaction.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Show my active persistent system prompt configuration and sources",
+    "Create a workspace persistent system prompt for this repository",
+    "Run a compaction dry-run test to verify prompt persistence"
+  ],
+  "author": {
+    "name": "dann2333",
+    "url": "https://github.com/dann2333"
+  },
+  "homepage": "https://github.com/dann2333/agy-system-prompt",
+  "repository": "https://github.com/dann2333/agy-system-prompt",
+  "license": "MIT",
+  "keywords": [
+    "system-prompt",
+    "compact",
+    "hooks",
+    "cli",
+    "context",
+    "prompt-injection"
+  ]
+}
